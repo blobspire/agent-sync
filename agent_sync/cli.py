@@ -11,7 +11,7 @@ import traceback
 from pathlib import Path
 from typing import List, Optional
 
-from . import VERSION, claudemd, links, report, settings, syncer, timer
+from . import VERSION, claudemd, codex, links, report, settings, syncer, timer
 from .context import AgentSyncError, Context, Paths, default_command, validate_host
 from .gitops import Git
 from .state import Backups, State, log
@@ -181,6 +181,10 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         print("replaced links with copies: " + ", ".join(copied))
     if claudemd.strip(ctx):
         print("CLAUDE.md: replaced the agent-sync block with the text it imported")
+    st = State(ctx.paths.state_dir)
+    for line in codex.strip(ctx, st):
+        print(line)
+    st.save()
     try:
         current = settings.read_current(ctx)
         if current is not None:

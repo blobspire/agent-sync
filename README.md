@@ -41,6 +41,8 @@ On each machine:
   shared `CLAUDE.md` and this host's `hosts/<host>.md`, and leaves other tools' blocks alone.
 - **Notes**: the shared `CLAUDE.md` loads `notes/INDEX.md`, one line per note, and tells agents to keep
   facts that hold on any machine there instead of in a single machine's memory.
+- **Codex** (optional): on machines with [Codex](https://github.com/openai/codex), the same instructions
+  and skills reach it too. See [Codex](#codex).
 
 A sync is: adopt new local entries and capture settings changes → secret-scan → commit → fetch and
 rebase onto the remote → push → re-link and regenerate. It costs no model tokens: it's a script, not an
@@ -102,7 +104,35 @@ keeps the local version instead). [SETUP.md](SETUP.md) walks an agent through al
 | `hosts/<host>.json` | `settings` overlay (`null` deletes a key), `exclude: {"skills": [...]}`, `requires: [{"command": "...", "hint": "..."}]` |
 | `hosts/<host>.md` | Instructions for one machine |
 | `notes/` | Cross-machine notes; `INDEX.md` is loaded every session |
-| `agent-sync.json` | `only: {"skills/x": ["laptop"]}`, `ignore`, `notify`, `notify_after_hours`, `max_file_mb` |
+| `agent-sync.json` | `only: {"skills/x": ["laptop"]}`, `ignore`, `notify`, `notify_after_hours`, `max_file_mb`, `codex` |
+
+## Codex
+
+Codex reads `~/.codex/AGENTS.md` and the skills in `~/.codex/skills`, not `CLAUDE.md`, and it doesn't
+expand `@imports`. Turn on `"codex": true` in `agent-sync.json` and, on every machine where `~/.codex` (or
+`$CODEX_HOME`) exists, each sync:
+
+- **renders your instructions for Codex**: `~/.claude/CLAUDE.md` with every `@import` filled in, the way
+  Claude Code reads it (relative to the importing file, `~` for home, at most four hops, never inside
+  code), relative note links turned into full paths, and whole-line HTML comments (tool markers) left out.
+  The result goes in one marked block of `~/.codex/AGENTS.md`; your own text outside it stays. The file
+  is written only when the result changes. Wrap anything Codex shouldn't see in
+  `<!-- claude-only -->` ... `<!-- /claude-only -->`.
+- **links your shared skills** into `~/.codex/skills`, as it does for `~/.claude/skills`. A Codex skill
+  of the same name that agent-sync didn't make is left alone (`doctor` mentions it).
+
+```json
+"codex": {
+  "instructions": true,
+  "skills": true,
+  "extra_skills": {"docket": "~/.claude/plugins/cache/docket/docket/*/skills/docket"}
+}
+```
+
+`extra_skills` links skills from outside the repo, such as a Claude Code plugin's; a glob picks the newest
+version. `"codex": false` in `hosts/<host>.json` turns it off for one machine, which removes the block and
+the links. `doctor` checks the block is current and under Codex's 32 KB default limit
+(`project_doc_max_bytes`), and `uninstall` leaves the text and real copies of the skills in place.
 
 ## Safety
 
@@ -136,7 +166,8 @@ See [SECURITY.md](SECURITY.md) for the threat model.
 
 ## Limits
 
-- Claude Code only, for now.
+- Claude Code, plus Codex for instructions and skills (settings aren't translated to Codex's
+  `config.toml`).
 - Auto memory stays per machine (Claude Code has no setting to move it). Notes are the shared alternative.
 - A settings value of JSON `null` can't be expressed in an overlay (`null` means delete).
 - Lists are replaced whole, not merged: if a machine edits a list that comes from `base.json` (say

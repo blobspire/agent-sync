@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 from typing import Iterator, List, Tuple
 
-from . import VERSION, claudemd, jsonutil, links, lint, settings, timer
+from . import VERSION, claudemd, codex, jsonutil, links, lint, settings, timer
 from .context import AgentSyncError, Context, Paths
 from .gitops import Git, GitError
 from .state import State, now, stamp
@@ -205,6 +205,7 @@ def doctor(ctx: Context) -> Tuple[bool, str]:
     if claudemd.outside_text(text):
         add("warn", "CLAUDE.md", "has text outside managed blocks that won't sync")
     _instruction_checks(ctx, doc, add)
+    codex.doctor(ctx, add)
 
     for req in ctx.hostfile.get("requires", []) or []:
         name = req.get("command") or req.get("path", "")
