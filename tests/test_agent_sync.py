@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parent.parent
 ENTRY = ROOT / "agent-sync"
 sys.path.insert(0, str(ROOT))
 
-from agent_sync import claudemd, jsonutil, lint, scan, timer  # noqa: E402
+from agent_sync import claudemd, codex, jsonutil, lint, scan, timer  # noqa: E402
+from agent_sync.context import Context, Paths  # noqa: E402
 
 ID = ["--git-name", "Test User", "--git-email", "test@example.com"]
 OLD = time.time() - 3600
@@ -1047,6 +1048,226 @@ class DoctorInstructionChecks(Base):
         self.assertIn("WARN  always-loaded instructions", out)
         # these checks only warn: none of them may turn doctor into a failure
         self.assertNotRegex(out, r"FAIL  (notes|settings from another|project memories|always-loaded)")
+
+
+# ---- codex --------------------------------------------------------------------------------------
+
+
+class CodexRenderTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="agent-sync-codex-"))
+        home = self.tmp / "home"
+        (home / ".claude").mkdir(parents=True)
+        self.repo = self.tmp / "repo"
+        (self.repo / "notes").mkdir(parents=True)
+        os.symlink(self.repo, home / ".claude" / "agent-config")
+        paths = Paths(home=home, claude=home / ".claude", config_dir=self.tmp / "cfg", state_dir=self.tmp / "state",
+                      default_repo=self.repo)
+        self.ctx = Context(paths=paths, repo=self.repo, host="a", git_name="", git_email="", command="agent-sync")
+        self.home = home
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write(self, rel: str, text: str) -> None:
+        p = self.home / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def test_imports_are_filled_in_like_claude_code_does(self):
+        self.write(".claude/CLAUDE.md", "intro\n@~/.claude/agent-config/CLAUDE.md\nSee the rules: @~/rules.md\n")
+        (self.repo / "CLAUDE.md").write_text("shared\n@notes/INDEX.md\n")
+        (self.repo / "notes" / "INDEX.md").write_text("- [Fact](fact.md) — when\n- [Gone](gone.md) — x\n")
+        (self.repo / "notes" / "fact.md").write_text("a fact\n")
+        self.write("rules.md", "rule one\n")
+        r = codex.render(self.ctx)
+        self.assertEqual(r.missing, [])
+        # a line that only imports becomes the imported text, relative to the file that imports it
+        self.assertIn("intro\nshared\n- [Fact](~/.claude/agent-config/notes/fact.md) — when", r.text)
+        self.assertIn("- [Gone](gone.md)", r.text)  # links to nothing are left as they were
+        # an import inside a sentence keeps the sentence and names the file
+        self.assertIn("See the rules: `~/rules.md` (below)\nrule one", r.text)
+        self.assertNotIn("@~/", r.text)
+
+    def test_code_comments_claude_only_and_missing_files(self):
+        self.write("rules.md", "rule one\n")
+        self.write(".claude/CLAUDE.md", "\n".join([
+            "<!-- BEGIN docket (managed) -->", "keep this", "<!-- END docket -->",
+            "write `@~/rules.md` to import", "```", "@~/rules.md", "```",
+            "<!-- claude-only -->", "use the Agent tool", "<!-- /claude-only -->",
+            "mail me@example.com", "@nowhere/file.md", "",
+        ]))
+        r = codex.render(self.ctx)
+        self.assertNotIn("BEGIN docket", r.text)
+        self.assertIn("keep this", r.text)
+        self.assertIn("write `@~/rules.md` to import", r.text)
+        self.assertIn("```\n@~/rules.md\n```", r.text)
+        self.assertNotIn("Agent tool", r.text)
+        self.assertNotIn("rule one", r.text)
+        self.assertIn("mail me@example.com", r.text)
+        self.assertIn("@nowhere/file.md", r.text)
+        self.assertEqual(r.missing, ["nowhere/file.md (in ~/.claude/CLAUDE.md)"])
+
+    def test_four_hops_at_most_and_no_cycles(self):
+        self.write(".claude/CLAUDE.md", "root\n@h1.md\n@loop.md\n")
+        for i in range(1, 6):
+            self.write(f".claude/h{i}.md", f"hop {i}\n@h{i + 1}.md\n")
+        self.write(".claude/loop.md", "loop\n@loop.md\n@CLAUDE.md\n")
+        r = codex.render(self.ctx)
+        for i in range(1, 5):
+            self.assertIn(f"hop {i}", r.text)
+        self.assertNotIn("hop 5", r.text)
+        self.assertIn("@h5.md", r.text)
+        self.assertEqual(r.text.count("loop\n"), 1)
+        self.assertEqual(r.text.count("root"), 1)
+
+    def test_unbalanced_claude_only_marker_is_reported(self):
+        self.write(".claude/CLAUDE.md", "a\n<!-- claude-only -->\nb\n")
+        r = codex.render(self.ctx)
+        self.assertIn("b", r.text)
+        self.assertEqual(r.unbalanced, ["~/.claude/CLAUDE.md"])
+
+    def test_newest_matching_skill_folder(self):
+        for v in ("0.9.0", "0.10.0", "0.8.1"):
+            self.write(f"plugins/x/{v}/skills/s/SKILL.md", f"version {v}\n")
+        self.write("plugins/x/0.11.0/skills/s/README.md", "no SKILL.md here\n")
+        found = codex.newest("~/plugins/x/*/skills/s", self.ctx)
+        self.assertEqual(found, self.home / "plugins/x/0.10.0/skills/s")
+        self.assertIsNone(codex.newest("~/plugins/none/*", self.ctx))
+
+
+class CodexSync(Base):
+    def enable(self, value) -> None:
+        a = self.a
+        manifest = json.loads((a.repo / "agent-sync.json").read_text())
+        manifest["codex"] = value
+        (a.repo / "agent-sync.json").write_text(json.dumps(manifest, indent=2))
+
+    def agents(self) -> str:
+        return self.a.read(".codex/AGENTS.md")
+
+    def test_instructions_and_skills_reach_codex(self):
+        a, b = self.a, self.b
+        a.write(".codex/AGENTS.md", "my own codex rule\n")
+        a.write(".codex/skills/own/SKILL.md", "---\nname: own\n---\n")
+        self.enable(True)
+        out = a.run().stdout
+        self.assertIn("AGENTS.md (Codex): added the agent-sync block", out)
+        text = self.agents()
+        self.assertTrue(text.startswith("my own codex rule\n"))
+        self.assertIn(codex.BEGIN, text)
+        self.assertIn("A-only rule", text)  # hosts/a.md, through the CLAUDE.md block's imports
+        self.assertNotIn("@~/", text)
+        foo = a.home / ".codex/skills/foo"
+        self.assertTrue(foo.is_symlink())
+        self.assertEqual(os.path.realpath(foo), os.path.realpath(a.repo / "skills/foo"))
+        self.assertFalse((a.home / ".codex/skills/own").is_symlink())
+
+        # nothing changed: nothing is written
+        before = (a.home / ".codex/AGENTS.md").stat().st_mtime_ns
+        out = a.run().stdout
+        self.assertNotIn("AGENTS.md", out)
+        self.assertEqual((a.home / ".codex/AGENTS.md").stat().st_mtime_ns, before)
+
+        # a change to the shared instructions reaches Codex on the next sync
+        with open(a.repo / "CLAUDE.md", "a") as fh:
+            fh.write("\nA new shared rule.\n")
+        a.run()
+        self.assertIn("A new shared rule.", self.agents())
+        out = a.run("doctor", ok=False).stdout
+        self.assertIn("ok    codex AGENTS.md: has the shared instructions", out)
+        self.assertIn("ok    codex skills: 1 linked", out)
+
+        # a machine without Codex gets nothing
+        b.run()
+        self.assertFalse((b.home / ".codex").exists())
+        self.assertIn("Codex isn't set up here", b.run("doctor", ok=False).stdout)
+
+    def test_extra_skills_follow_the_newest_version_and_off_cleans_up(self):
+        a = self.a
+        a.write(".codex/AGENTS.md", "mine\n")
+        a.write("plugins/tool/1.2.0/skills/tool/SKILL.md", "---\nname: tool\n---\nold\n")
+        self.enable({"extra_skills": {"tool": "~/plugins/tool/*/skills/tool"}})
+        a.run()
+        link = a.home / ".codex/skills/tool"
+        self.assertEqual(os.path.realpath(link), os.path.realpath(a.home / "plugins/tool/1.2.0/skills/tool"))
+        a.write("plugins/tool/1.10.0/skills/tool/SKILL.md", "---\nname: tool\n---\nnew\n")
+        a.run()
+        self.assertEqual(os.path.realpath(link), os.path.realpath(a.home / "plugins/tool/1.10.0/skills/tool"))
+
+        # turned off for this host: the block and the links go, the user's own text stays
+        hostfile = a.hostfile()
+        hostfile["codex"] = False
+        (a.repo / "hosts/a.json").write_text(json.dumps(hostfile, indent=2))
+        a.run()
+        self.assertEqual(self.agents(), "mine\n")
+        self.assertFalse(link.exists() or link.is_symlink())
+        self.assertFalse((a.home / ".codex/skills/foo").is_symlink())
+
+    def test_removed_skill_unlinks_and_a_codex_skill_of_the_same_name_is_left_alone(self):
+        a = self.a
+        a.write(".codex/skills/foo/SKILL.md", "---\nname: foo\n---\ncodex's own foo\n")
+        a.write(".claude/skills/bar/SKILL.md", "---\nname: bar\n---\n", old=True)
+        self.enable(True)
+        a.run()
+        self.assertFalse((a.home / ".codex/skills/foo").is_symlink())
+        self.assertIn("codex's own foo", a.read(".codex/skills/foo/SKILL.md"))
+        self.assertTrue((a.home / ".codex/skills/bar").is_symlink())
+        self.assertIn("not linked, because a Codex skill of the same name is already there: foo",
+                      a.run("doctor", ok=False).stdout)
+        shutil.rmtree(a.repo / "skills/bar")
+        a.run()
+        self.assertFalse((a.home / ".codex/skills/bar").exists() or (a.home / ".codex/skills/bar").is_symlink())
+
+    def test_off_leaves_links_it_did_not_make(self):
+        a = self.a
+        (a.home / ".codex/skills").mkdir(parents=True)
+        os.symlink(a.repo / "skills/foo", a.home / ".codex/skills/by-hand")
+        a.run()  # codex isn't turned on: a link someone made into the repo stays
+        self.assertTrue((a.home / ".codex/skills/by-hand").is_symlink())
+
+    def test_a_bad_agents_md_does_not_stop_the_sync(self):
+        a = self.a
+        (a.home / ".codex").mkdir()
+        (a.home / ".codex/AGENTS.md").write_bytes(b"\xff\xfe not utf-8\n")
+        self.enable(True)
+        a.write(".claude/commands/later.md", "still syncs\n", old=True)
+        out = a.run().stdout
+        self.assertIn("Couldn't update Codex's copy", out)
+        self.assertIn("commands/later.md", self.remote_files())
+
+    def test_marker_quoted_in_the_instructions_does_not_wedge_the_block(self):
+        a = self.a
+        a.write(".codex/AGENTS.md", "")
+        with open(a.repo / "CLAUDE.md", "a") as fh:
+            fh.write("\n```\n<!-- BEGIN agent-sync (example) -->\n<!-- END agent-sync -->\n```\n")
+        self.enable(True)
+        a.run()
+        a.run()
+        self.assertNotIn("damaged", a.run().stdout)
+        self.assertEqual(self.agents().count("<!-- BEGIN agent-sync"), 1)
+
+    def test_damaged_markers_are_left_alone_and_reported(self):
+        a = self.a
+        a.write(".codex/AGENTS.md", f"{codex.BEGIN}\n{codex.BEGIN}\nx\n{claudemd.END}\n")
+        before = self.agents()
+        self.enable(True)
+        out = a.run().stdout
+        self.assertIn("markers are damaged", out)
+        self.assertEqual(self.agents(), before)
+
+    def test_uninstall_keeps_codex_working(self):
+        a = self.a
+        a.write(".codex/AGENTS.md", "mine\n")
+        self.enable(True)
+        a.run()
+        a.run("uninstall")
+        text = self.agents()
+        self.assertNotIn("BEGIN agent-sync", text)
+        self.assertNotIn("copied here by agent-sync", text)
+        self.assertIn("A-only rule", text)
+        foo = a.home / ".codex/skills/foo"
+        self.assertTrue(foo.is_dir() and not foo.is_symlink())
 
 
 if __name__ == "__main__":

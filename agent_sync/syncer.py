@@ -8,7 +8,7 @@ import subprocess
 import traceback
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import claudemd, jsonutil, links, scan, settings
+from . import claudemd, codex, jsonutil, links, scan, settings
 from .context import KINDS, AgentSyncError, Context
 from .gitops import Git, GitError
 from .state import Backups, State, lock, log, now
@@ -93,6 +93,15 @@ def apply(
         )
     else:
         st.close_problem("claude-md")
+
+    # Codex: the same instructions and skills, where Codex is installed and the manifest asks for it
+    try:
+        lines += codex.apply(ctx, st, backups, dry_run=dry_run)
+        st.close_problem("codex")
+    except Exception as exc:  # Codex's copy must never stop the sync itself
+        st.open_problem("codex", f"Couldn't update Codex's copy of the setup ({type(exc).__name__}: {exc}).",
+                        f"The traceback is in {ctx.paths.tilde(ctx.paths.state_dir / 'sync.log')}.")
+        log(ctx.paths.state_dir, "codex step failed:\n" + traceback.format_exc())
 
     if backups.used and not dry_run:
         lines.append(f"backups: {ctx.paths.tilde(backups.root)}")
