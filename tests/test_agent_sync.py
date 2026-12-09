@@ -481,6 +481,36 @@ class TwoMachines(Base):
 
 
 
+class RemovedSkillLeftovers(Base):
+    def test_leftover_caches_do_not_keep_a_removed_skill_linked(self):
+        a, b = self.a, self.b
+        link = b.claude / "skills/foo"
+        self.assertTrue(link.is_symlink())
+        # b ran the skill's scripts once: git ignores the caches, so deleting the skill leaves them behind
+        b.write(".local/share/agent-config/skills/foo/scripts/__pycache__/tool.cpython-312.pyc", "cache")
+        shutil.rmtree(a.repo / "skills/foo")
+        a.run()
+        self.assertNotIn("skills/foo/SKILL.md", self.remote_files())
+        b.run()
+        self.assertFalse((b.repo / "skills/foo/SKILL.md").exists())
+        self.assertTrue((b.repo / "skills/foo/scripts/__pycache__").is_dir())  # the leftover is really there
+        self.assertFalse(link.is_symlink() or link.exists())
+
+    def test_a_new_skill_can_reuse_the_name_of_a_removed_one_with_leftovers(self):
+        a, b = self.a, self.b
+        b.write(".local/share/agent-config/skills/foo/scripts/__pycache__/tool.cpython-312.pyc", "cache")
+        shutil.rmtree(a.repo / "skills/foo")
+        a.run()
+        b.run()
+        b.write(".claude/skills/foo/SKILL.md", "---\nname: foo\n---\nv2, written here\n", old=True)
+        out = b.run().stdout
+        self.assertNotIn("Didn't adopt", out)
+        self.assertTrue((b.claude / "skills/foo").is_symlink())
+        self.assertIn("v2, written here", b.read(".local/share/agent-config/skills/foo/SKILL.md"))
+        self.assertFalse((b.repo / "skills/foo/scripts").exists())
+        self.assertIn("skills/foo/SKILL.md", self.remote_files())
+
+
 class ReviewFixes(Base):
     """Regression pins for the defects the first fresh-eyes review found."""
 

@@ -62,6 +62,31 @@ def _entries(path: Path) -> List[str]:
         return []
 
 
+LEFTOVER_DIRS = {"__pycache__"}
+LEFTOVER_FILES = {".DS_Store"}
+
+
+def _leftovers_only(path: Path) -> bool:
+    """A folder holding nothing but caches git ignores (__pycache__, *.pyc, .DS_Store): what deleting a shared
+    skill leaves behind in a clone, since git removes only the files it tracks."""
+    if not path.is_dir() or path.is_symlink():
+        return False
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d not in LEFTOVER_DIRS]
+        if any(not (f in LEFTOVER_FILES or f.endswith(".pyc")) for f in files):
+            return False
+    return True
+
+
+def _repo_entries(kind: str, repo_dir: Path) -> List[str]:
+    """The repo's shared entries of one kind. A skill counts only if its folder has SKILL.md (as on the Codex
+    side): a removed skill's leftover caches must not keep its link alive."""
+    names = _entries(repo_dir)
+    if kind == "skills":
+        names = [n for n in names if (repo_dir / n / "SKILL.md").is_file()]
+    return names
+
+
 def _real(path: Path) -> str:
     return os.path.realpath(str(path))
 
@@ -143,7 +168,7 @@ def plan(ctx: Context, adopt_all: bool = False, prefer: str = "repo") -> List[Ac
             # or the repo itself). Leave the whole kind alone.
             actions.append(Action(kind, "", "foreign", f"~/.claude/{kind} is itself a link to {os.readlink(dest_dir)}"))
             continue
-        repo_names = _entries(repo_dir)
+        repo_names = _repo_entries(kind, repo_dir)
         repo_folded = {_fold(n): n for n in repo_names}
         for name in repo_names:
             src, dst = repo_dir / name, dest_dir / name
@@ -228,6 +253,8 @@ def apply(ctx: Context, actions: List[Action], backups: Backups) -> List[str]:
                 backups.move(dst)
                 os.symlink(src, dst)
             elif a.op == "adopt":
+                if _leftovers_only(src):
+                    shutil.rmtree(src)  # caches left by a removed skill of the same name
                 if src.exists() or src.is_symlink():
                     problems.append(f"Didn't adopt {ctx.paths.tilde(dst)}: the repo already has {a.rel} "
                                     "(maybe under a name differing only in case).")
