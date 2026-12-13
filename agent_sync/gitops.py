@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -120,6 +121,22 @@ class Git:
 
     def staged_patch(self) -> str:
         return self.run("diff", "--cached", "-U0", "--no-color", "--no-renames", "--no-ext-diff").stdout
+
+    def unpushed_patches(self) -> List[Tuple[str, List[str]]]:
+        """(short hash, its patch against each parent) for every local commit that no remote branch has."""
+        # "commit " can't start a line of a patch. A parent the commit doesn't differ from gets no entry of its own.
+        out = self.run(
+            "-c", "log.showRoot=true", "log", "-m", "-p", "-U0", "--format=commit %h %p", "--no-color", "--no-renames",
+            "--no-ext-diff", "--no-show-signature", "HEAD", "--not", "--remotes=origin", timeout=NETWORK_TIMEOUT,
+        ).stdout
+        commits: List[Tuple[str, int, List[str]]] = []
+        for entry in re.split(r"(?m)^commit ", out)[1:]:
+            header, _, patch = entry.partition("\n")
+            sha, *parents = header.split()
+            if not commits or commits[-1][0] != sha:
+                commits.append((sha, len(parents), []))
+            commits[-1][2].append(patch)
+        return [(sha, patches) for sha, parents, patches in commits if len(patches) >= parents]
 
     def staged_sizes(self) -> List[Tuple[str, int]]:
         sizes = []

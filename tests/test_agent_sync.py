@@ -1089,6 +1089,93 @@ class SaferFirstRun(Base):
         self.assertEqual([f for f in self.remote_files().splitlines() if f.startswith("skills/foo/")],
                          ["skills/foo/.env.example", "skills/foo/SKILL.md"])
 
+    # commits made with git, not agent-sync -------------------------------------------------------
+
+    TOKEN = "T=ghp_" + "a1B2" * 9
+
+    def commit_by_hand(self, m: Machine, text: str) -> str:
+        m.write(".claude/skills/foo/notes.txt", text + "\n")
+        m.git("add", "-A")
+        m.git("commit", "-q", "-m", "by hand")
+        return m.git("rev-parse", "--short", "HEAD").stdout.strip()
+
+    def undo_as_the_hint_says(self, m: Machine) -> None:
+        command = m.state()["problems"]["unpushed"]["hint"].split("`")[1]
+        m.git(*command.split()[3:])  # drop `git -C <repo>`
+
+    def test_secret_in_a_hand_made_commit_is_not_pushed(self):
+        self.a.run()  # level with the remote, so the commit isn't rebased and keeps its hash
+        sha = self.commit_by_hand(self.a, self.TOKEN)
+        (self.a.claude / "skills/foo/notes.txt").write_text("gone now\n")  # a later commit doesn't clean history
+        self.a.run()
+        self.assertIn(f"commit {sha}, skills/foo/notes.txt:1: GitHub token", self.a.hook())
+        self.assertNotIn("notes.txt", self.remote_files())
+        self.undo_as_the_hint_says(self.a)
+        self.a.run()
+        self.assertEqual(self.a.hook(), "")
+        history = subprocess.run(["git", "-C", str(self.remote), "log", "-p", "main"], capture_output=True, text=True)
+        self.assertIn("gone now", history.stdout)
+        self.assertNotIn("ghp_", history.stdout)
+
+    def test_allow_marker_releases_a_hand_made_commit(self):
+        self.commit_by_hand(self.a, self.TOKEN)
+        self.a.run()
+        self.assertIn("unpushed", self.problems(self.a))
+        self.undo_as_the_hint_says(self.a)
+        self.commit_by_hand(self.a, self.TOKEN + "  # agent-sync: allow")
+        self.a.run()
+        self.assertNotIn("unpushed", self.problems(self.a))
+        self.assertIn("notes.txt", self.remote_files())
+
+    def test_first_push_scans_every_commit(self):
+        c = Machine(self.tmp, "c")
+        c.write(".claude/skills/foo/SKILL.md", "foo\n", old=True)
+        c.run("new", "--host", "c", *ID)
+        self.commit_by_hand(c, self.TOKEN)
+        empty = self.tmp / "empty.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(empty)], check=True)
+        c.git("remote", "add", "origin", str(empty))
+        c.run()
+        self.assertIn("unpushed", self.problems(c))
+        self.assertEqual(subprocess.run(["git", "-C", str(empty), "branch"], capture_output=True, text=True).stdout, "")
+        self.undo_as_the_hint_says(c)
+        (c.claude / "skills/foo/notes.txt").unlink()
+        c.run()
+        self.assertEqual(self.problems(c), {})
+        self.assertIn("main", subprocess.run(["git", "-C", str(empty), "branch"], capture_output=True, text=True).stdout)
+
+    def test_secrets_already_on_the_remote_do_not_hold_later_syncs(self):
+        o = self.outsider()
+        o.write(".local/share/agent-config/skills/foo/old.txt", self.TOKEN + "\n")
+        o.write(".local/share/agent-config/skills/foo/.env", "X=1\n")
+        o.write(".local/share/agent-config/commands/hello.md", "outsider\n")
+        self.push_as_outsider(o, "before the scan existed")
+        self.a.write(".claude/commands/hello.md", "a\n")
+        self.a.run()
+        self.assertIn("conflict", self.problems(self.a))
+        # a merge commit brings the old lines along: they aren't new, so they don't count
+        self.a.git("pull", "-q", "--no-rebase", "origin", "main", ok=False)
+        (self.a.repo / "commands/hello.md").write_text("merged\n")
+        self.a.git("add", "-A")
+        self.a.git("commit", "-q", "-m", "merge")
+        self.a.run()
+        self.assertEqual(self.problems(self.a), {})
+        self.assertIn("merged", subprocess.run(["git", "-C", str(self.remote), "show", "main:commands/hello.md"],
+                                               capture_output=True, text=True).stdout)
+
+    def test_secret_added_while_merging_is_not_pushed(self):
+        o = self.outsider()
+        o.write(".local/share/agent-config/notes/x.md", "x\n")
+        self.push_as_outsider(o, "x")
+        self.a.write(".claude/commands/hello.md", "a\n")
+        self.a.git("commit", "-q", "-a", "-m", "by hand")
+        self.a.git("fetch", "-q")
+        self.a.git("merge", "-q", "--no-commit", "origin/main")
+        self.commit_by_hand(self.a, self.TOKEN)
+        self.a.run()
+        self.assertIn("skills/foo/notes.txt:1: GitHub token", self.a.hook())
+        self.assertNotIn("notes.txt", self.remote_files())
+
 
 class SecretNameTest(unittest.TestCase):
     SECRET = ["GITHUB_TOKEN", "SECRET_KEY", "DB_PASSWORD_PROD", "githubToken", "ANTHROPIC_API_KEY",

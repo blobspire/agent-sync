@@ -197,6 +197,17 @@ def outgoing_issues(git: Git, pairs: List[Tuple[str, str]], allow_deletes: bool,
     return issues
 
 
+def unpushed_findings(git: Git) -> List[str]:
+    """Secrets in commits about to be pushed, whoever made them: 'commit 1a2b3c4, skills/x/a.sh:12: GitHub token'.
+
+    Only commits the remote doesn't have yet. In a merge, only lines that neither side had."""
+    findings = []
+    for sha, patches in git.unpushed_patches():
+        per_parent = [scan.scan_added_lines(p) for p in patches]
+        findings += [f"commit {sha}, {f}" for f in per_parent[0] if all(f in other for other in per_parent[1:])]
+    return findings
+
+
 # ---- sync ---------------------------------------------------------------------------------------
 
 
@@ -418,7 +429,22 @@ def _exchange(ctx: Context, st: State, git: Git, lines: List[str], accept_rewrit
             ahead, _ = git.ahead_behind(branch)
         if not recovering:
             st.close_problem("conflict")
-        if recovering or not ahead:
+        if recovering:
+            return incoming
+        findings = unpushed_findings(git) if ahead else []
+        if findings:
+            repo = ctx.paths.tilde(ctx.paths.repo_link)
+            undo = f"reset -q --soft origin/{branch}" if git.remote_branch_exists(branch) else "update-ref -d HEAD"
+            st.open_problem(
+                "unpushed",
+                "Local commits were NOT pushed: possible secrets: " + "; ".join(findings[:8])
+                + (" ..." if len(findings) > 8 else "") + ".",
+                f"They're still only on this machine. `git -C {repo} {undo}` undoes the unpushed commits but keeps the "
+                f"files. Take the secret out (or add `{scan.ALLOW}` to the line if it isn't one), then run `agent-sync`.",
+            )
+            return None
+        st.close_problem("unpushed")
+        if not ahead:
             return incoming
         try:
             if git.push(branch):
