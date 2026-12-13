@@ -1040,21 +1040,90 @@ class SaferFirstRun(Base):
         self.assertNotIn("effortLevel", self.b.settings())
         self.assertIsNone(self.b.hostfile()["settings"]["effortLevel"])
 
+    # credentials in env, and .env files ---------------------------------------------------------
+
+    def test_env_credentials_stay_local_and_ordinary_env_still_syncs(self):
+        s = self.a.settings()
+        secret = {"ENCRYPTION_KEY": "correct-horse", "DATABASE_URL": "postgres://app:s3cret@db.example.com/x"}
+        s["env"].update(secret, API_BASE_URL="https://api.example.com/v1")
+        self.a.set_settings(s)
+        self.a.run()
+        self.assertEqual(self.a.hostfile()["settings"]["env"], {"X": "1", "API_BASE_URL": "https://api.example.com/v1"})
+        self.assertEqual(self.a.settings()["env"], s["env"])
+
+    def test_a_credential_an_older_version_already_synced_can_still_be_deleted(self):
+        overlay = self.a.hostfile()
+        overlay["settings"]["env"]["ENCRYPTION_KEY"] = "correct-horse"
+        (self.a.repo / "hosts/a.json").write_text(json.dumps(overlay))
+        self.a.run()
+        self.assertEqual(self.a.settings()["env"]["ENCRYPTION_KEY"], "correct-horse")  # nothing moves by itself
+        s = self.a.settings()
+        del s["env"]["ENCRYPTION_KEY"]
+        self.a.set_settings(s)
+        self.a.run()
+        self.a.run()
+        self.assertNotIn("ENCRYPTION_KEY", self.a.settings()["env"])
+        self.assertNotIn("ENCRYPTION_KEY", self.a.hostfile()["settings"]["env"])
+
+    def test_new_env_file_is_held_in_a_repo_without_the_template_gitignore(self):
+        (self.a.repo / ".gitignore").write_text(".DS_Store\n")  # what an older version's template had
+        self.a.write(".claude/skills/foo/.env.example", "DB_PASSWORD=\n")
+        self.a.run()
+        self.assertNotIn("held", self.problems(self.a))
+        self.a.write(".claude/skills/foo/.env", "DB_PASSWORD=hunter2\n")
+        self.a.run()
+        self.assertIn("skills/foo/.env: .env file", self.a.hook())
+        self.assertNotIn("skills/foo/.env\n", self.remote_files())
+        # meant to be shared: the allow marker releases it, and later edits aren't held again
+        self.a.write(".claude/skills/foo/.env", "# agent-sync: allow\nMODE=fast\n")
+        self.a.run()
+        self.assertIn("skills/foo/.env\n", self.remote_files())
+        self.a.write(".claude/skills/foo/.env", "MODE=slow\n")
+        self.a.run()
+        self.assertNotIn("held", self.problems(self.a))
+
+    def test_template_gitignore_keeps_env_files_and_keys_on_the_machine(self):
+        for name in (".env", ".env.local", "server.pem", "id.key", ".venv/x.py", "node_modules/y.js", ".env.example"):
+            self.a.write(f".claude/skills/foo/{name}", "x\n")
+        self.a.run()
+        self.assertEqual([f for f in self.remote_files().splitlines() if f.startswith("skills/foo/")],
+                         ["skills/foo/.env.example", "skills/foo/SKILL.md"])
+
 
 class SecretNameTest(unittest.TestCase):
     SECRET = ["GITHUB_TOKEN", "SECRET_KEY", "DB_PASSWORD_PROD", "githubToken", "ANTHROPIC_API_KEY",
               "AWS_SECRET_ACCESS_KEY", "DB_PASS", "SMTP_PASS", "NPM_AUTH", "BASIC_AUTH", "MINIO_ACCESS_KEY",
-              "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", "CLAUDE_CODE_OAUTH_TOKEN"]
+              "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", "CLAUDE_CODE_OAUTH_TOKEN", "ENCRYPTION_KEY",
+              "SUPABASE_SERVICE_ROLE_KEY"]
     SHARED = ["MAX_THINKING_TOKENS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "MAX_MCP_OUTPUT_TOKENS",
               "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "GIT_AUTHOR_NAME", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL",
               "TOKENIZERS_PARALLELISM", "USE_CREDENTIAL_HELPER", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
-              "CLAUDE_CODE_DISABLE_MOUSE", "AUTHOR"]
+              "CLAUDE_CODE_DISABLE_MOUSE", "AUTHOR", "STRIPE_PUBLIC_KEY", "KEYBOARD", "MONKEY", "KEY_REPEAT"]
+    SECRET_VALUES = [
+        "postgres://app:s3cret@db.example.com/prod", "redis://:pw@cache:6379", "http://me:pw@proxy.example.com:8080",
+        "https://abc123@o1.example.com/2", "Authorization: Bearer abcd1234", "Authorization=Basic%20YTpi",
+        "x-api-key: abcd", "Bearer abcd12345", "https://mcp.example.com/sse?api_key=abc", "host=db password=pw",
+        "https://hooks.example.com/services/T0/B0/abc", "https://example.com/api/webhooks/1/abc",
+    ]
+    SHARED_VALUES = [
+        "https://api.example.com/v1?page=2", "http://proxy.example.com:8080", "http://localhost:4317",
+        "ssh://git@github.com/me/repo", "git@github.com:me/repo.git", "ssh -i ~/.ssh/id_ed25519", "1", "high",
+        "https://registry.example.com/@scope/pkg", "X-Team: research", "--max-old-space-size=8192",
+        "/usr/local/bin:/usr/bin", "http://localhost:9000/webhook", "",
+    ]
 
     def test_env_names(self):
         for name in self.SECRET:
             self.assertTrue(scan.is_secret_setting(["env", name], "x"), name)
         for name in self.SHARED:
             self.assertFalse(scan.is_secret_setting(["env", name], "x"), name)
+
+    def test_env_values(self):
+        for value in self.SECRET_VALUES:
+            self.assertTrue(scan.is_secret_setting(["env", "X"], value), value)
+            self.assertFalse(scan.is_secret_setting(["statusLine", "command"], value), value)  # env only
+        for value in self.SHARED_VALUES:
+            self.assertFalse(scan.is_secret_setting(["env", "X"], value), value)
 
 
 class LintTest(unittest.TestCase):
