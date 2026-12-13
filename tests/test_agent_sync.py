@@ -1219,8 +1219,9 @@ class SaferFirstRun(Base):
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(empty)], check=True)
 
         def snapshot() -> list:
+            # Not ~/Library: macOS's own Python caches bytecode there.
             return sorted((str(p), p.lstat().st_mtime_ns, p.is_symlink() or p.is_dir() or p.read_bytes())
-                          for p in c.home.rglob("*"))
+                          for p in c.home.rglob("*") if "Library" not in p.relative_to(c.home).parts)
 
         before = snapshot()
         out = c.run("new", "--host", "c", "--remote", str(empty), "--dry-run", *ID).stdout
