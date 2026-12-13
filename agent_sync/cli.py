@@ -7,13 +7,14 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import traceback
 from pathlib import Path
 from typing import List, Optional
 
-from . import VERSION, claudemd, codex, links, report, settings, syncer, timer
+from . import VERSION, claudemd, codex, jsonutil, links, report, settings, syncer, timer
 from .context import AgentSyncError, Context, Paths, default_command, validate_host
-from .gitops import Git
+from .gitops import NETWORK_TIMEOUT, Git, GitError, anyone_can_read, https_url
 from .state import Backups, State, log
 
 TEMPLATE = Path(__file__).resolve().parent.parent / "template"
@@ -68,20 +69,106 @@ def _preflight(args: argparse.Namespace) -> None:
         )
 
 
-def cmd_new(args: argparse.Namespace) -> int:
-    paths = Paths.from_env()
-    _refuse_if_set_up(paths, args.force)
-    _preflight(args)
-    repo = Path(args.dir).expanduser().absolute() if args.dir else paths.default_repo
-    if repo.exists() and any(repo.iterdir()):
-        raise AgentSyncError(f"{repo} already exists and isn't empty.")
+def _check_host(args: argparse.Namespace, host_files: List[str]) -> None:
+    """Refuse a name that another machine uses: the two would overwrite each other's settings."""
+    taken = {Path(f).stem.casefold() for f in host_files}
+    if args.host.casefold() in taken and not args.same_machine:
+        raise AgentSyncError(
+            f"The config repo already has a machine named {args.host!r}. Pick another --host. If this is that same "
+            "machine being set up again, use `agent-sync init` with --same-machine: it gets its settings back, and "
+            "where the ones here now differ, those win."
+        )
+
+
+def _already_set_up_as(paths: Paths, repo: Path, host: str) -> bool:
+    try:
+        cfg = jsonutil.load(paths.config_file, {}) or {}
+    except ValueError:
+        return False
+    return cfg.get("host") == host and cfg.get("repo") == str(repo)
+
+
+def _hosts_on_remote(url: str) -> List[str]:
+    """The files in hosts/ on the remote's main branch; none if it's empty or can't be reached (sync says so)."""
+    with tempfile.TemporaryDirectory(prefix="agent-sync-") as tmp:
+        git = Git(Path(tmp))
+        try:
+            git.run("init", "-q")
+            git.run("fetch", "-q", "--depth=1", url, "main", timeout=NETWORK_TIMEOUT)
+            return git.out("ls-tree", "--name-only", "FETCH_HEAD", "hosts/").splitlines()
+        except GitError:
+            return []
+
+
+def _check_private(args: argparse.Namespace) -> None:
+    public = anyone_can_read(args.remote)
+    if public and not args.allow_public:
+        raise AgentSyncError(
+            f"Anyone can read {https_url(args.remote)} without logging in, and this would push your settings, "
+            "instructions and skills to it. Make it private and try again (or pass --allow-public if you mean it)."
+        )
+    if public is None:
+        print("couldn't check whether the remote is private; make sure it is")
+
+
+def _create_repo(paths: Paths, repo: Path, args: argparse.Namespace) -> Context:
+    """A config repo made from the template, with nothing committed yet."""
     shutil.copytree(TEMPLATE, repo, dirs_exist_ok=True)
     os.chmod(repo, 0o700)
     r = subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], capture_output=True, text=True)
     if r.returncode != 0:  # git older than 2.28
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
         subprocess.run(["git", "-C", str(repo), "symbolic-ref", "HEAD", "refs/heads/main"], check=True)
-    ctx = _context(paths, repo, args)
+    return _context(paths, repo, args)
+
+
+def _preview_new(paths: Paths, args: argparse.Namespace) -> None:
+    """What `new` would do and share, worked out on copies in a temporary folder."""
+    with tempfile.TemporaryDirectory(prefix="agent-sync-") as tmp:
+        ctx = _create_repo(paths, Path(tmp) / "agent-config", args)
+        git = Git(ctx.repo)
+        template = git.stage_all()
+        print(f"dry run for host {ctx.host} (nothing changes on this machine, nothing is pushed):")
+        _print(syncer.apply(ctx, State(paths.state_dir), Backups(paths.state_dir, paths.claude), adopt=True,
+                            prefer="local", dry_run=True))
+        ctx.save_hostfile()
+        doc = claudemd.path(ctx)
+        own_text = claudemd.outside_text(doc.read_text(encoding="utf-8")) if doc.exists() else ""
+        if own_text:
+            ctx.host_md.write_text(own_text + "\n", encoding="utf-8")
+        for a in links.plan(ctx, adopt_all=True):
+            if a.op == "adopt":
+                src, dst = paths.claude / a.kind / a.name, ctx.repo / a.kind / a.name
+                shutil.copytree(src, dst, symlinks=True) if src.is_dir() else shutil.copy2(src, dst)
+        pairs = git.stage_all()
+        keys = ", ".join(jsonutil.leaf_paths(ctx.hostfile.get("settings", {})))
+        print("would share, besides the template's own files:")
+        for _, path in [p for p in pairs if p not in template]:
+            print(f"  {path}" + (f"  ({keys})" if keys and path == f"hosts/{ctx.host}.json" else ""))
+        ignored = git.ignored()
+        if ignored:
+            print("would stay on this machine (the repo's .gitignore):")
+            _print([f"  {path}" for path in ignored])
+        issues = syncer.outgoing_issues(git, pairs, False, False, syncer.LARGE_MB)
+        if issues:
+            print("! nothing would be pushed until this is fixed: " + " | ".join(issues))
+
+
+def cmd_new(args: argparse.Namespace) -> int:
+    paths = Paths.from_env()
+    if not args.dry_run:
+        _refuse_if_set_up(paths, args.force)
+    _preflight(args)
+    repo = Path(args.dir).expanduser().absolute() if args.dir else paths.default_repo
+    if repo.exists() and any(repo.iterdir()):
+        raise AgentSyncError(f"{repo} already exists and isn't empty.")
+    if args.remote:
+        _check_private(args)
+        _check_host(args, _hosts_on_remote(args.remote))
+    if args.dry_run:
+        _preview_new(paths, args)
+        return 0
+    ctx = _create_repo(paths, repo, args)
     if args.remote:
         Git(repo).run("remote", "add", "origin", args.remote)
     ctx.save_config()
@@ -107,6 +194,8 @@ def cmd_init(args: argparse.Namespace) -> int:
         os.chmod(repo, 0o700)
     elif not (repo / ".git").exists():
         raise AgentSyncError(f"{repo} exists but isn't a git checkout.")
+    if not _already_set_up_as(paths, repo, args.host):
+        _check_host(args, [p.name for p in (repo / "hosts").glob("*")])
     ctx = _context(paths, repo, args)
     st = State(paths.state_dir)
     backups = Backups(paths.state_dir, paths.claude)
@@ -188,7 +277,6 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     try:
         current = settings.read_current(ctx)
         if current is not None:
-            from . import jsonutil
             jsonutil.write_atomic(settings.settings_path(ctx), jsonutil.dumps(settings.strip_tool_hook(current)))
     except settings.Unreadable:
         print("settings.json isn't valid JSON; remove agent-sync's SessionStart hook from it by hand")
@@ -220,10 +308,15 @@ def parser() -> argparse.ArgumentParser:
         sp.add_argument("--git-name", help="commit author name (default: git config user.name)")
         sp.add_argument("--git-email", help="commit author email (default: git config user.email)")
         sp.add_argument("--force", action="store_true", help="set up again even if already set up")
+        sp.add_argument("--same-machine", action="store_true",
+                        help="--host is already in the config repo, and this is that machine being set up again")
 
     sp = sub.add_parser("new", help="create a config repo from this machine's current setup")
     identity(sp)
     sp.add_argument("--remote", help="git URL of an empty private repo to push to")
+    sp.add_argument("--allow-public", action="store_true", help="push even if anyone can read the remote")
+    sp.add_argument("--dry-run", action="store_true",
+                    help="list what would be shared and what would stay on this machine, change nothing")
     sp.set_defaults(func=cmd_new)
 
     sp = sub.add_parser("init", help="set up this machine from an existing config repo")

@@ -6,12 +6,14 @@ Each simulated machine is a temp HOME; a bare git repo stands in for GitHub. Run
 
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -20,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ENTRY = ROOT / "agent-sync"
 sys.path.insert(0, str(ROOT))
 
-from agent_sync import claudemd, codex, jsonutil, lint, scan, timer  # noqa: E402
+from agent_sync import claudemd, codex, gitops, jsonutil, lint, scan, timer  # noqa: E402
 from agent_sync.context import Context, Paths  # noqa: E402
 
 ID = ["--git-name", "Test User", "--git-email", "test@example.com"]
@@ -1175,6 +1177,115 @@ class SaferFirstRun(Base):
         self.a.run()
         self.assertIn("skills/foo/notes.txt:1: GitHub token", self.a.hook())
         self.assertNotIn("notes.txt", self.remote_files())
+
+    # setting up ----------------------------------------------------------------------------------
+
+    def test_a_name_another_machine_uses_is_refused(self):
+        before = self.a.settings()
+        for folder, name in (("c1", "a"), ("c2", "A")):  # macOS can't tell hosts/a.json from hosts/A.json
+            c = Machine(self.tmp, folder)
+            c.set_settings({"model": "c-model"})
+            for extra in (["--dry-run"], []):
+                r = c.run("init", self.url, "--host", name, "--adopt", *extra, *ID, ok=False)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("--same-machine", r.stderr)
+            self.assertFalse((c.home / ".config/agent-sync/config.json").exists())
+            self.assertEqual(c.settings(), {"model": "c-model"})
+        d = Machine(self.tmp, "d")
+        r = d.run("new", "--host", "a", "--remote", self.url, *ID, ok=False)
+        self.assertIn("--same-machine", r.stderr)
+        self.assertFalse(d.repo.exists())
+        self.a.run()
+        self.assertEqual(self.a.settings(), before)
+
+    def test_the_same_machine_set_up_again_gets_its_settings_back(self):
+        before = self.a.settings()
+        again = Machine(self.tmp, "reinstalled")
+        again.run("init", self.url, "--host", "a", "--adopt", "--same-machine", *ID)
+        self.assertEqual(without_hook(again.settings()), json.loads(
+            json.dumps(without_hook(before)).replace(str(self.a.home), str(again.home))))
+        # on a machine that is already set up, --force is enough, as before
+        self.b.run("init", self.url, "--host", "b", "--adopt", "--force", *ID)
+        self.assertEqual(self.b.hook(), "")
+
+    def test_new_dry_run_lists_what_is_shared_and_held_back_and_changes_nothing(self):
+        c = Machine(self.tmp, "c")
+        c.write(".claude/skills/foo/SKILL.md", "foo\n", old=True)
+        c.write(".claude/skills/foo/.env", "X=1\n")
+        c.write(".claude/skills/bad/SKILL.md", "T=ghp_" + "a1B2" * 9 + "\n", old=True)
+        c.write(".claude/CLAUDE.md", "my rule\n")
+        c.set_settings({"model": "m", "env": {"GITHUB_TOKEN": "x", "Y": "1"}})
+        empty = self.tmp / "empty.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(empty)], check=True)
+
+        def snapshot() -> list:
+            return sorted((str(p), p.lstat().st_mtime_ns, p.is_symlink() or p.is_dir() or p.read_bytes())
+                          for p in c.home.rglob("*"))
+
+        before = snapshot()
+        out = c.run("new", "--host", "c", "--remote", str(empty), "--dry-run", *ID).stdout
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(subprocess.run(["git", "-C", str(empty), "branch"], capture_output=True, text=True).stdout, "")
+        shared, held = out.split("would share")[1].split("would stay on this machine")
+        for line in ("hosts/c.json  (model, env.Y)", "hosts/c.md", "skills/foo/SKILL.md"):
+            self.assertIn(f"  {line}\n", shared)
+        self.assertIn("(look like secrets): env.GITHUB_TOKEN", out)
+        self.assertIn("  skills/foo/.env\n", held)
+        self.assertIn("skills/bad/SKILL.md:1: GitHub token", held)
+        self.assertNotIn("ghp_", out)
+
+    # a remote anyone can read --------------------------------------------------------------------
+
+    def serve(self, status: int = 200) -> str:
+        """The URL of an HTTP server holding a copy of the remote: open to anyone, or answering `status`."""
+        subprocess.run(["git", "-C", str(self.remote), "update-server-info"], check=True)
+        folder = str(self.tmp)
+
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args):
+                super().__init__(*args, directory=folder)
+
+            def do_GET(self):
+                if status == 200:
+                    return super().do_GET()
+                self.send_response(status)
+                self.send_header("WWW-Authenticate", "Basic")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/remote.git"
+
+    def test_new_refuses_a_remote_anyone_can_read(self):
+        c = Machine(self.tmp, "c")
+        url = self.serve()
+        r = c.run("new", "--host", "c", "--remote", url.replace("//", "//me:pw@"), *ID, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"Anyone can read {url}", r.stderr)
+        self.assertFalse(c.repo.exists())
+        c.run("new", "--host", "c", "--remote", url, "--allow-public", *ID)
+        self.assertTrue(c.repo.exists())
+
+    def test_doctor_warns_about_a_remote_anyone_can_read_but_sync_does_not_ask(self):
+        self.a.git("remote", "set-url", "origin", self.serve())
+        self.assertIn("WARN  remote: anyone can read it", self.a.run("doctor", ok=False).stdout)
+        self.assertNotIn("anyone can read", self.a.run().stdout)
+
+    def test_anyone_can_read(self):
+        self.assertTrue(gitops.anyone_can_read(self.serve()))
+        self.assertFalse(gitops.anyone_can_read(self.url))
+        for status in (401, 403, 404):
+            self.assertIs(gitops.anyone_can_read(self.serve(status)), False, status)
+        self.assertIsNone(gitops.anyone_can_read("http://127.0.0.1:1/x.git"))  # nothing answers
+        self.assertIsNone(gitops.anyone_can_read("git@work-alias:me/x.git"))
+        for url in ("git@github.com:me/x.git", "ssh://git@github.com:22/me/x.git", "https://me:t@github.com/me/x.git"):
+            self.assertEqual(gitops.https_url(url), "https://github.com/me/x.git")
 
 
 class SecretNameTest(unittest.TestCase):
