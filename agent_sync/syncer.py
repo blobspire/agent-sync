@@ -34,7 +34,7 @@ def apply(
     try:
         local = None
         if adopt:
-            secrets = settings.adopt(ctx, save=not dry_run)
+            secrets, received = settings.adopt(ctx, save=not dry_run)
             if dry_run:
                 local = secrets
             if secrets:
@@ -42,6 +42,9 @@ def apply(
                     "settings: keeping on this machine only (look like secrets): "
                     + ", ".join(jsonutil.leaf_paths(secrets))
                 )
+            if received:
+                lines.append(f"settings: this machine {'would get' if dry_run else 'gets'} shared settings it didn't "
+                             "have: " + ", ".join(received))
         else:
             captured = settings.capture(ctx, dry_run)
             if captured:

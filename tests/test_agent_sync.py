@@ -998,6 +998,48 @@ class SaferFirstRun(Base):
         self.b.run()
         self.assertEqual(self.b.read(".claude/skills/foo/SKILL.md"), "v2\n")
 
+    # settings on a further machine ---------------------------------------------------------------
+
+    SHARED = {"effortLevel": "high", "permissions": {"deny": ["Bash(rm -rf /)"]}, "env": {"A": "1", "B": "2"}}
+
+    def share_settings(self) -> None:
+        (self.a.repo / "settings/base.json").write_text(json.dumps(self.SHARED))
+        self.a.run()
+
+    def test_adopt_receives_shared_settings_and_says_so(self):
+        self.share_settings()
+        c = Machine(self.tmp, "c")
+        c.set_settings({"model": "c-model", "env": {"A": "mine"}})
+        listed = "shared settings it didn't have: effortLevel, permissions.deny, env.B"
+        init = ["init", self.url, "--host", "c", "--adopt", *ID]
+        self.assertIn(listed, c.run(*init, "--dry-run").stdout)
+        self.assertIn(listed, c.run(*init).stdout)
+        self.assertEqual(without_hook(c.settings()),
+                         {**self.SHARED, "model": "c-model", "env": {"A": "mine", "B": "2"}})
+        self.assertEqual(c.hostfile()["settings"], {"model": "c-model", "env": {"A": "mine"}})
+
+    def test_adopt_on_an_empty_machine_gets_the_shared_settings(self):
+        self.share_settings()
+        c = Machine(self.tmp, "c")
+        c.run("init", self.url, "--host", "c", "--adopt", *ID)
+        self.assertEqual(without_hook(c.settings()), self.SHARED)
+        self.assertEqual(c.hostfile(), {})
+
+    def test_a_key_switched_off_on_one_machine_stays_off(self):
+        self.share_settings()
+        self.b.run()
+        s = self.b.settings()
+        del s["effortLevel"]
+        self.b.set_settings(s)
+        self.b.run()
+        self.b.run()
+        self.assertNotIn("effortLevel", self.b.settings())
+        self.assertIsNone(self.b.hostfile()["settings"]["effortLevel"])
+        # and setting the machine up again keeps that choice
+        self.b.run("init", self.url, "--host", "b", "--adopt", "--force", *ID)
+        self.assertNotIn("effortLevel", self.b.settings())
+        self.assertIsNone(self.b.hostfile()["settings"]["effortLevel"])
+
 
 class SecretNameTest(unittest.TestCase):
     SECRET = ["GITHUB_TOKEN", "SECRET_KEY", "DB_PASSWORD_PROD", "githubToken", "ANTHROPIC_API_KEY",
