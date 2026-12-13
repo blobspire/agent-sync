@@ -3,6 +3,7 @@
 ## What agent-sync touches
 
 - **Network**: only your config repo's git remote, through your own git credentials (`git fetch`, `git push`).
+  `new` and `doctor` also ask the same server over HTTPS, without credentials, whether anyone can read the repo.
   No telemetry, no other hosts.
 - **Files**: `~/.claude/{skills,commands,agents}/` (symlinks it created), `~/.claude/settings.json`,
   agent-sync's block in `~/.claude/CLAUDE.md`, the link `~/.claude/agent-config`, its config in
@@ -12,7 +13,8 @@
 
 ## Threat model
 
-The config repo is the trust root. **Keep it private.** Anyone who can push to it can change the skills,
+The config repo is the trust root. **Keep it private**: `new` refuses a remote anyone can read and `doctor`
+warns about one, but nothing checks who else has access. Anyone who can push to it can change the skills,
 hook commands and instructions that Claude Code runs on every one of your machines. That's the point of
 the tool, but it means repo write access is equivalent to running code as you on each machine. Protect
 it like an SSH key: limit collaborators, use credentials scoped to it where your host allows, and review
@@ -30,14 +32,18 @@ Consequences worth knowing:
 
 Secrets don't belong in the config repo, even a private one. agent-sync helps keep them out:
 
-- Before each commit, added lines are scanned for private keys, GitHub/Anthropic/OpenAI/AWS/Slack/Google
-  token shapes, and long mixed values assigned to names containing key, secret, token or password. A hit
-  holds the commit. The report names the file, line and kind, never the value.
-- In `settings.json`, values with those shapes and `env` entries named like `*_TOKEN`, `*_SECRET` or
-  `*_API_KEY` are kept in `~/.local/state/agent-sync/local-settings.json` (mode 600) on that machine only.
+- Before each commit, and again before any commit is pushed, added lines are scanned for private keys,
+  GitHub/Anthropic/OpenAI/AWS/Slack/Google token shapes, and values of 20 or more mixed characters assigned to
+  names containing API key, secret, token or password. A hit, or a new `.env` file, holds the sync. The report
+  names the file, line and kind, never the value.
+- In `settings.json`, values with those shapes are kept in `~/.local/state/agent-sync/local-settings.json`
+  (mode 600) on that machine only. So are `env` entries named like `*_TOKEN`, `*_SECRET`, `*_PASSWORD` or
+  `*_KEY`, and `env` values with a login in a URL, an `Authorization` or API-key header, a password or token in
+  a query, or a webhook URL. Values already in the repo are not moved out.
 
-The scan is a seatbelt, not a guarantee: it can't recognize every secret. Prefer `settings.local.json`,
-environment variables or a secret manager.
+The scan is a seatbelt, not a guarantee. It misses short passwords, unfamiliar token formats, database and
+webhook URLs outside `env`, and binary files. If a secret does get pushed, rotate it first. Prefer environment
+variables set in your shell, or a secret manager.
 
 ## Reporting a vulnerability
 

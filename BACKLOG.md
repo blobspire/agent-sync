@@ -27,11 +27,13 @@ normal path; each is either rare, cosmetic, or only keeps something local that c
   machine add to a shared list without pinning it.
 - A stale full-copy rewrite of settings.json (an editor holding an old copy) pins old base values into the
   host overlay.
-- Secret env-name coverage: generic `*_KEY` names (ENCRYPTION_KEY, SIGNING_KEY, MASTER_KEY,
-  SUPABASE_SERVICE_ROLE_KEY), `*_PWD`/`*_PW`, `*_PAT`, AUTHORIZATION, BEARER, and ANTHROPIC_CUSTOM_HEADERS
-  carrying `Authorization: Bearer ...` still sync when the value has no recognizable shape. False positives
-  (AUTH_URL, SSH_AUTH_SOCK, *_CREDENTIALS_FILE, PASSWORD_MIN_LENGTH) only stay local.
-- Secret scan misses: binary files, added lines starting with `++`, webhook and database URLs, `hf_` tokens.
+- Secret env-name coverage: `*_PWD`/`*_PW`, `*_PAT`, AUTHORIZATION and BEARER still sync when the value has no
+  recognizable shape. False positives (AUTH_URL, SSH_AUTH_SOCK, *_CREDENTIALS_FILE, PASSWORD_MIN_LENGTH, a
+  `*_KEY` that is only a path) only stay local.
+- Env credentials synced by an older version stay in the overlay or base until someone takes them out; nothing
+  points them out.
+- Secret scan misses: binary files, added lines starting with `++`, webhook and database URLs outside `env`,
+  `hf_` tokens.
 - A symlinked settings.json or CLAUDE.md (from a dotfiles manager) is replaced by a regular file.
 - `settings factor` treats hosts without a host file as having no settings.
 - JSON `null` values are dropped on adopt; a literal `{{HOME}}` in a user string doesn't round-trip.
@@ -50,6 +52,7 @@ normal path; each is either rare, cosmetic, or only keeps something local that c
 ## Setup and tooling
 - `_preflight` reads only `git config --global`, missing identities from `[include]` files or
   `GIT_AUTHOR_*` env; `init --dry-run` also requires an identity.
+- The public-remote check can't tell for SSH host aliases and servers without HTTPS; it says so and goes on.
 - `init` with an existing checkout doesn't compare its remote to the URL given; `init --dry-run` clones.
 - systemd unit text doesn't escape `%` or `$` in paths; `default_command()` can record a relative path.
 - `scripts/check-private.sh` doesn't check commit author fields, binary files, or file names without

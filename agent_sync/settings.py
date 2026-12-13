@@ -244,10 +244,12 @@ def _drop(obj: dict, path: Tuple[str, ...]) -> None:
             break
 
 
-def adopt(ctx: Context, save: bool = True) -> dict:
-    """Make this host's overlay reproduce the current settings.json exactly.
+def adopt(ctx: Context, save: bool = True) -> Tuple[dict, List[str]]:
+    """Fold the current settings.json into this host's overlay: its values win over the shared ones.
 
-    Returns the secret values kept local. With save=False only ctx.hostfile changes (for --dry-run).
+    Shared settings it lacks are received, not switched off; only a null already in the overlay (someone's
+    choice) keeps a key off. Returns the secret values kept local and the dotted paths received. With
+    save=False only ctx.hostfile changes (for --dry-run).
     """
     current = read_current(ctx) or {}
     shared, secret = split_secrets(strip_tool_hook(current))
@@ -256,8 +258,11 @@ def adopt(ctx: Context, save: bool = True) -> dict:
             jsonutil.save(local_path(ctx), secret, mode=0o600)
         else:
             local_path(ctx).unlink(missing_ok=True)
-    _set_overlay(ctx, jsonutil.unsubstitute(shared, ctx.placeholders()), save=save)
-    return secret
+    own = jsonutil.unsubstitute(shared, ctx.placeholders())
+    target = jsonutil.merge(effective(ctx), own)
+    _set_overlay(ctx, target, save=save)
+    kept_local = jsonutil.leaf_paths(secret)
+    return secret, [p for p in jsonutil.leaf_paths(jsonutil.diff(own, target)) if p not in kept_local]
 
 
 def write(ctx: Context, backups: Optional[Backups], dry_run: bool = False, local: Optional[dict] = None) -> List[str]:

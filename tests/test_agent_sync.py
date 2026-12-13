@@ -6,12 +6,14 @@ Each simulated machine is a temp HOME; a bare git repo stands in for GitHub. Run
 
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -20,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 ENTRY = ROOT / "agent-sync"
 sys.path.insert(0, str(ROOT))
 
-from agent_sync import claudemd, codex, jsonutil, lint, scan, timer  # noqa: E402
+from agent_sync import claudemd, codex, gitops, jsonutil, lint, scan, timer  # noqa: E402
 from agent_sync.context import Context, Paths  # noqa: E402
 
 ID = ["--git-name", "Test User", "--git-email", "test@example.com"]
@@ -974,20 +976,353 @@ class ReviewFixesRound3(Base):
         self.assertFalse((self.b.repo / "skills/foo/notes.txt").exists())
 
 
+class SaferFirstRun(Base):
+    """Regression pins for what a review of a stranger's first run found."""
+
+    def problems(self, m: Machine) -> dict:
+        return m.state()["problems"]
+
+    # git -----------------------------------------------------------------------------------------
+
+    def test_text_that_is_not_utf8_does_not_stop_syncing(self):
+        self.a.write(".claude/skills/foo/menu.txt", "")
+        (self.a.claude / "skills/foo/menu.txt").write_bytes(b"caf\xe9\n")
+        self.a.run()
+        self.assertNotIn("error", self.problems(self.a))
+        self.b.run()
+        self.assertEqual((self.b.claude / "skills/foo/menu.txt").read_bytes(), b"caf\xe9\n")
+
+    def test_commit_signing_that_needs_a_person_does_not_stop_syncing(self):
+        (self.a.home / ".gitconfig").write_text("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n")
+        self.a.write(".claude/skills/foo/SKILL.md", "v2\n")
+        self.a.run()
+        self.assertNotIn("error", self.problems(self.a))
+        self.b.run()
+        self.assertEqual(self.b.read(".claude/skills/foo/SKILL.md"), "v2\n")
+
+    # settings on a further machine ---------------------------------------------------------------
+
+    SHARED = {"effortLevel": "high", "permissions": {"deny": ["Bash(rm -rf /)"]}, "env": {"A": "1", "B": "2"}}
+
+    def share_settings(self) -> None:
+        (self.a.repo / "settings/base.json").write_text(json.dumps(self.SHARED))
+        self.a.run()
+
+    def test_adopt_receives_shared_settings_and_says_so(self):
+        self.share_settings()
+        c = Machine(self.tmp, "c")
+        c.set_settings({"model": "c-model", "env": {"A": "mine"}})
+        listed = "shared settings it didn't have: effortLevel, permissions.deny, env.B"
+        init = ["init", self.url, "--host", "c", "--adopt", *ID]
+        self.assertIn(listed, c.run(*init, "--dry-run").stdout)
+        self.assertIn(listed, c.run(*init).stdout)
+        self.assertEqual(without_hook(c.settings()),
+                         {**self.SHARED, "model": "c-model", "env": {"A": "mine", "B": "2"}})
+        self.assertEqual(c.hostfile()["settings"], {"model": "c-model", "env": {"A": "mine"}})
+
+    def test_adopt_on_an_empty_machine_gets_the_shared_settings(self):
+        self.share_settings()
+        c = Machine(self.tmp, "c")
+        c.run("init", self.url, "--host", "c", "--adopt", *ID)
+        self.assertEqual(without_hook(c.settings()), self.SHARED)
+        self.assertEqual(c.hostfile(), {})
+
+    def test_a_key_switched_off_on_one_machine_stays_off(self):
+        self.share_settings()
+        self.b.run()
+        s = self.b.settings()
+        del s["effortLevel"]
+        self.b.set_settings(s)
+        self.b.run()
+        self.b.run()
+        self.assertNotIn("effortLevel", self.b.settings())
+        self.assertIsNone(self.b.hostfile()["settings"]["effortLevel"])
+        # and setting the machine up again keeps that choice
+        self.b.run("init", self.url, "--host", "b", "--adopt", "--force", *ID)
+        self.assertNotIn("effortLevel", self.b.settings())
+        self.assertIsNone(self.b.hostfile()["settings"]["effortLevel"])
+
+    # credentials in env, and .env files ---------------------------------------------------------
+
+    def test_env_credentials_stay_local_and_ordinary_env_still_syncs(self):
+        s = self.a.settings()
+        secret = {"ENCRYPTION_KEY": "correct-horse", "DATABASE_URL": "postgres://app:s3cret@db.example.com/x"}
+        s["env"].update(secret, API_BASE_URL="https://api.example.com/v1")
+        self.a.set_settings(s)
+        self.a.run()
+        self.assertEqual(self.a.hostfile()["settings"]["env"], {"X": "1", "API_BASE_URL": "https://api.example.com/v1"})
+        self.assertEqual(self.a.settings()["env"], s["env"])
+
+    def test_a_credential_an_older_version_already_synced_can_still_be_deleted(self):
+        overlay = self.a.hostfile()
+        overlay["settings"]["env"]["ENCRYPTION_KEY"] = "correct-horse"
+        (self.a.repo / "hosts/a.json").write_text(json.dumps(overlay))
+        self.a.run()
+        self.assertEqual(self.a.settings()["env"]["ENCRYPTION_KEY"], "correct-horse")  # nothing moves by itself
+        s = self.a.settings()
+        del s["env"]["ENCRYPTION_KEY"]
+        self.a.set_settings(s)
+        self.a.run()
+        self.a.run()
+        self.assertNotIn("ENCRYPTION_KEY", self.a.settings()["env"])
+        self.assertNotIn("ENCRYPTION_KEY", self.a.hostfile()["settings"]["env"])
+
+    def test_new_env_file_is_held_in_a_repo_without_the_template_gitignore(self):
+        (self.a.repo / ".gitignore").write_text(".DS_Store\n")  # what an older version's template had
+        self.a.write(".claude/skills/foo/.env.example", "DB_PASSWORD=\n")
+        self.a.run()
+        self.assertNotIn("held", self.problems(self.a))
+        self.a.write(".claude/skills/foo/.env", "DB_PASSWORD=hunter2\n")
+        self.a.run()
+        self.assertIn("skills/foo/.env: .env file", self.a.hook())
+        self.assertNotIn("skills/foo/.env\n", self.remote_files())
+        # meant to be shared: the allow marker releases it, and later edits aren't held again
+        self.a.write(".claude/skills/foo/.env", "# agent-sync: allow\nMODE=fast\n")
+        self.a.run()
+        self.assertIn("skills/foo/.env\n", self.remote_files())
+        self.a.write(".claude/skills/foo/.env", "MODE=slow\n")
+        self.a.run()
+        self.assertNotIn("held", self.problems(self.a))
+
+    def test_template_gitignore_keeps_env_files_and_keys_on_the_machine(self):
+        for name in (".env", ".env.local", "server.pem", "id.key", ".venv/x.py", "node_modules/y.js", ".env.example"):
+            self.a.write(f".claude/skills/foo/{name}", "x\n")
+        self.a.run()
+        self.assertEqual([f for f in self.remote_files().splitlines() if f.startswith("skills/foo/")],
+                         ["skills/foo/.env.example", "skills/foo/SKILL.md"])
+
+    # commits made with git, not agent-sync -------------------------------------------------------
+
+    TOKEN = "T=ghp_" + "a1B2" * 9
+
+    def commit_by_hand(self, m: Machine, text: str) -> str:
+        m.write(".claude/skills/foo/notes.txt", text + "\n")
+        m.git("add", "-A")
+        m.git("commit", "-q", "-m", "by hand")
+        return m.git("rev-parse", "--short", "HEAD").stdout.strip()
+
+    def undo_as_the_hint_says(self, m: Machine) -> None:
+        command = m.state()["problems"]["unpushed"]["hint"].split("`")[1]
+        m.git(*command.split()[3:])  # drop `git -C <repo>`
+
+    def test_secret_in_a_hand_made_commit_is_not_pushed(self):
+        self.a.run()  # level with the remote, so the commit isn't rebased and keeps its hash
+        sha = self.commit_by_hand(self.a, self.TOKEN)
+        (self.a.claude / "skills/foo/notes.txt").write_text("gone now\n")  # a later commit doesn't clean history
+        self.a.run()
+        self.assertIn(f"commit {sha}, skills/foo/notes.txt:1: GitHub token", self.a.hook())
+        self.assertNotIn("notes.txt", self.remote_files())
+        self.undo_as_the_hint_says(self.a)
+        self.a.run()
+        self.assertEqual(self.a.hook(), "")
+        history = subprocess.run(["git", "-C", str(self.remote), "log", "-p", "main"], capture_output=True, text=True)
+        self.assertIn("gone now", history.stdout)
+        self.assertNotIn("ghp_", history.stdout)
+
+    def test_allow_marker_releases_a_hand_made_commit(self):
+        self.commit_by_hand(self.a, self.TOKEN)
+        self.a.run()
+        self.assertIn("unpushed", self.problems(self.a))
+        self.undo_as_the_hint_says(self.a)
+        self.commit_by_hand(self.a, self.TOKEN + "  # agent-sync: allow")
+        self.a.run()
+        self.assertNotIn("unpushed", self.problems(self.a))
+        self.assertIn("notes.txt", self.remote_files())
+
+    def test_first_push_scans_every_commit(self):
+        c = Machine(self.tmp, "c")
+        c.write(".claude/skills/foo/SKILL.md", "foo\n", old=True)
+        c.run("new", "--host", "c", *ID)
+        self.commit_by_hand(c, self.TOKEN)
+        empty = self.tmp / "empty.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(empty)], check=True)
+        c.git("remote", "add", "origin", str(empty))
+        c.run()
+        self.assertIn("unpushed", self.problems(c))
+        self.assertEqual(subprocess.run(["git", "-C", str(empty), "branch"], capture_output=True, text=True).stdout, "")
+        self.undo_as_the_hint_says(c)
+        (c.claude / "skills/foo/notes.txt").unlink()
+        c.run()
+        self.assertEqual(self.problems(c), {})
+        self.assertIn("main", subprocess.run(["git", "-C", str(empty), "branch"], capture_output=True, text=True).stdout)
+
+    def test_secrets_already_on_the_remote_do_not_hold_later_syncs(self):
+        o = self.outsider()
+        o.write(".local/share/agent-config/skills/foo/old.txt", self.TOKEN + "\n")
+        o.write(".local/share/agent-config/skills/foo/.env", "X=1\n")
+        o.write(".local/share/agent-config/commands/hello.md", "outsider\n")
+        self.push_as_outsider(o, "before the scan existed")
+        self.a.write(".claude/commands/hello.md", "a\n")
+        self.a.run()
+        self.assertIn("conflict", self.problems(self.a))
+        # a merge commit brings the old lines along: they aren't new, so they don't count
+        self.a.git("pull", "-q", "--no-rebase", "origin", "main", ok=False)
+        (self.a.repo / "commands/hello.md").write_text("merged\n")
+        self.a.git("add", "-A")
+        self.a.git("commit", "-q", "-m", "merge")
+        self.a.run()
+        self.assertEqual(self.problems(self.a), {})
+        self.assertIn("merged", subprocess.run(["git", "-C", str(self.remote), "show", "main:commands/hello.md"],
+                                               capture_output=True, text=True).stdout)
+
+    def test_secret_added_while_merging_is_not_pushed(self):
+        o = self.outsider()
+        o.write(".local/share/agent-config/notes/x.md", "x\n")
+        self.push_as_outsider(o, "x")
+        self.a.write(".claude/commands/hello.md", "a\n")
+        self.a.git("commit", "-q", "-a", "-m", "by hand")
+        self.a.git("fetch", "-q")
+        self.a.git("merge", "-q", "--no-commit", "origin/main")
+        self.commit_by_hand(self.a, self.TOKEN)
+        self.a.run()
+        self.assertIn("skills/foo/notes.txt:1: GitHub token", self.a.hook())
+        self.assertNotIn("notes.txt", self.remote_files())
+
+    # setting up ----------------------------------------------------------------------------------
+
+    def test_a_name_another_machine_uses_is_refused(self):
+        before = self.a.settings()
+        for folder, name in (("c1", "a"), ("c2", "A")):  # macOS can't tell hosts/a.json from hosts/A.json
+            c = Machine(self.tmp, folder)
+            c.set_settings({"model": "c-model"})
+            for extra in (["--dry-run"], []):
+                r = c.run("init", self.url, "--host", name, "--adopt", *extra, *ID, ok=False)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("--same-machine", r.stderr)
+            self.assertFalse((c.home / ".config/agent-sync/config.json").exists())
+            self.assertEqual(c.settings(), {"model": "c-model"})
+        d = Machine(self.tmp, "d")
+        r = d.run("new", "--host", "a", "--remote", self.url, *ID, ok=False)
+        self.assertIn("--same-machine", r.stderr)
+        self.assertFalse(d.repo.exists())
+        self.a.run()
+        self.assertEqual(self.a.settings(), before)
+
+    def test_the_same_machine_set_up_again_gets_its_settings_back(self):
+        before = self.a.settings()
+        again = Machine(self.tmp, "reinstalled")
+        again.run("init", self.url, "--host", "a", "--adopt", "--same-machine", *ID)
+        self.assertEqual(without_hook(again.settings()), json.loads(
+            json.dumps(without_hook(before)).replace(str(self.a.home), str(again.home))))
+        # on a machine that is already set up, --force is enough, as before
+        self.b.run("init", self.url, "--host", "b", "--adopt", "--force", *ID)
+        self.assertEqual(self.b.hook(), "")
+
+    def test_new_dry_run_lists_what_is_shared_and_held_back_and_changes_nothing(self):
+        c = Machine(self.tmp, "c")
+        c.write(".claude/skills/foo/SKILL.md", "foo\n", old=True)
+        c.write(".claude/skills/foo/.env", "X=1\n")
+        c.write(".claude/skills/bad/SKILL.md", "T=ghp_" + "a1B2" * 9 + "\n", old=True)
+        c.write(".claude/CLAUDE.md", "my rule\n")
+        c.set_settings({"model": "m", "env": {"GITHUB_TOKEN": "x", "Y": "1"}})
+        empty = self.tmp / "empty.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(empty)], check=True)
+
+        def snapshot() -> list:
+            # Not ~/Library: macOS's own Python caches bytecode there.
+            return sorted((str(p), p.lstat().st_mtime_ns, p.is_symlink() or p.is_dir() or p.read_bytes())
+                          for p in c.home.rglob("*") if "Library" not in p.relative_to(c.home).parts)
+
+        before = snapshot()
+        out = c.run("new", "--host", "c", "--remote", str(empty), "--dry-run", *ID).stdout
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(subprocess.run(["git", "-C", str(empty), "branch"], capture_output=True, text=True).stdout, "")
+        shared, held = out.split("would share")[1].split("would stay on this machine")
+        for line in ("hosts/c.json  (model, env.Y)", "hosts/c.md", "skills/foo/SKILL.md"):
+            self.assertIn(f"  {line}\n", shared)
+        self.assertIn("(look like secrets): env.GITHUB_TOKEN", out)
+        self.assertIn("  skills/foo/.env\n", held)
+        self.assertIn("skills/bad/SKILL.md:1: GitHub token", held)
+        self.assertNotIn("ghp_", out)
+
+    # a remote anyone can read --------------------------------------------------------------------
+
+    def serve(self, status: int = 200) -> str:
+        """The URL of an HTTP server holding a copy of the remote: open to anyone, or answering `status`."""
+        subprocess.run(["git", "-C", str(self.remote), "update-server-info"], check=True)
+        folder = str(self.tmp)
+
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def __init__(self, *args):
+                super().__init__(*args, directory=folder)
+
+            def do_GET(self):
+                if status == 200:
+                    return super().do_GET()
+                self.send_response(status)
+                self.send_header("WWW-Authenticate", "Basic")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}/remote.git"
+
+    def test_new_refuses_a_remote_anyone_can_read(self):
+        c = Machine(self.tmp, "c")
+        url = self.serve()
+        r = c.run("new", "--host", "c", "--remote", url.replace("//", "//me:pw@"), *ID, ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"Anyone can read {url}", r.stderr)
+        self.assertFalse(c.repo.exists())
+        c.run("new", "--host", "c", "--remote", url, "--allow-public", *ID)
+        self.assertTrue(c.repo.exists())
+
+    def test_doctor_warns_about_a_remote_anyone_can_read_but_sync_does_not_ask(self):
+        self.a.git("remote", "set-url", "origin", self.serve())
+        self.assertIn("WARN  remote: anyone can read it", self.a.run("doctor", ok=False).stdout)
+        self.assertNotIn("anyone can read", self.a.run().stdout)
+
+    def test_anyone_can_read(self):
+        self.assertTrue(gitops.anyone_can_read(self.serve()))
+        self.assertFalse(gitops.anyone_can_read(self.url))
+        for status in (401, 403, 404):
+            self.assertIs(gitops.anyone_can_read(self.serve(status)), False, status)
+        self.assertIsNone(gitops.anyone_can_read("http://127.0.0.1:1/x.git"))  # nothing answers
+        self.assertIsNone(gitops.anyone_can_read("git@work-alias:me/x.git"))
+        for url in ("git@github.com:me/x.git", "ssh://git@github.com:22/me/x.git", "https://me:t@github.com/me/x.git"):
+            self.assertEqual(gitops.https_url(url), "https://github.com/me/x.git")
+
+
 class SecretNameTest(unittest.TestCase):
     SECRET = ["GITHUB_TOKEN", "SECRET_KEY", "DB_PASSWORD_PROD", "githubToken", "ANTHROPIC_API_KEY",
               "AWS_SECRET_ACCESS_KEY", "DB_PASS", "SMTP_PASS", "NPM_AUTH", "BASIC_AUTH", "MINIO_ACCESS_KEY",
-              "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", "CLAUDE_CODE_OAUTH_TOKEN"]
+              "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", "CLAUDE_CODE_OAUTH_TOKEN", "ENCRYPTION_KEY",
+              "SUPABASE_SERVICE_ROLE_KEY"]
     SHARED = ["MAX_THINKING_TOKENS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "MAX_MCP_OUTPUT_TOKENS",
               "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "GIT_AUTHOR_NAME", "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL",
               "TOKENIZERS_PARALLELISM", "USE_CREDENTIAL_HELPER", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS",
-              "CLAUDE_CODE_DISABLE_MOUSE", "AUTHOR"]
+              "CLAUDE_CODE_DISABLE_MOUSE", "AUTHOR", "STRIPE_PUBLIC_KEY", "KEYBOARD", "MONKEY", "KEY_REPEAT"]
+    SECRET_VALUES = [
+        "postgres://app:s3cret@db.example.com/prod", "redis://:pw@cache:6379", "http://me:pw@proxy.example.com:8080",
+        "https://abc123@o1.example.com/2", "Authorization: Bearer abcd1234", "Authorization=Basic%20YTpi",
+        "x-api-key: abcd", "Bearer abcd12345", "https://mcp.example.com/sse?api_key=abc", "host=db password=pw",
+        "https://hooks.example.com/services/T0/B0/abc", "https://example.com/api/webhooks/1/abc",
+    ]
+    SHARED_VALUES = [
+        "https://api.example.com/v1?page=2", "http://proxy.example.com:8080", "http://localhost:4317",
+        "ssh://git@github.com/me/repo", "git@github.com:me/repo.git", "ssh -i ~/.ssh/id_ed25519", "1", "high",
+        "https://registry.example.com/@scope/pkg", "X-Team: research", "--max-old-space-size=8192",
+        "/usr/local/bin:/usr/bin", "http://localhost:9000/webhook", "",
+    ]
 
     def test_env_names(self):
         for name in self.SECRET:
             self.assertTrue(scan.is_secret_setting(["env", name], "x"), name)
         for name in self.SHARED:
             self.assertFalse(scan.is_secret_setting(["env", name], "x"), name)
+
+    def test_env_values(self):
+        for value in self.SECRET_VALUES:
+            self.assertTrue(scan.is_secret_setting(["env", "X"], value), value)
+            self.assertFalse(scan.is_secret_setting(["statusLine", "command"], value), value)  # env only
+        for value in self.SHARED_VALUES:
+            self.assertFalse(scan.is_secret_setting(["env", "X"], value), value)
 
 
 class LintTest(unittest.TestCase):

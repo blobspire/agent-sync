@@ -10,7 +10,7 @@ from typing import Iterator, List, Tuple
 
 from . import VERSION, claudemd, codex, jsonutil, links, lint, settings, timer
 from .context import AgentSyncError, Context, Paths
-from .gitops import Git, GitError
+from .gitops import Git, GitError, anyone_can_read
 from .state import State, now, stamp
 
 STALE_SECONDS = 24 * 3600
@@ -158,6 +158,12 @@ def doctor(ctx: Context) -> Tuple[bool, str]:
         r = git.run("ls-remote", "-q", "origin", "HEAD", check=False, timeout=30)
         if r.returncode == 0:
             add("ok", "remote", git.remote_url())
+            public = anyone_can_read(git.remote_url())
+            if public:
+                add("warn", "remote", "anyone can read it without logging in, and it holds your settings and notes: "
+                    "make it private")
+            elif public is None:
+                add("ok", "remote", "couldn't check whether it's private; make sure it is")
         else:
             add("fail", "remote", f"can't reach {git.remote_url()}: {(r.stderr or '').strip()[:200]}")
     else:
