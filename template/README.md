@@ -15,15 +15,15 @@ Work through these in order. Ask the user before installing software or using `s
    ```
 2. **Make sure git can reach this repo.** With GitHub: `gh auth login`, then `gh auth setup-git`. Logins
    need the user's hands; ask them to run those.
-3. **Pick a short name for this computer** with the user (for example `laptop` or `desktop`). If a file in
-   `hosts/` already matches this computer, use that name.
+3. **Pick a short name for this computer** with the user (for example `laptop` or `desktop`) that isn't in
+   `hosts/` yet. If this same computer was set up before, use its old name and add `--same-machine` below.
 4. **Preview, then install.**
    ```bash
    agent-sync init <this repo's git URL> --host <name> --adopt --dry-run
    agent-sync init <this repo's git URL> --host <name> --adopt
    ```
-   `--adopt` keeps this computer's current settings as its own overlay (nothing changes behaviour on the
-   first install), shares any skills that exist only here, and backs up local copies that differ.
+   `--adopt` keeps this computer's current settings as its own overlay, adds the shared settings it lacks
+   (the dry run lists them), shares any skills that exist only here, and backs up local copies that differ.
 5. **Fill the gaps.** `agent-sync doctor` lists commands, plugins and tools the settings refer to that this
    computer doesn't have yet. Install them (see `requires` in `hosts/*.json` for hints) or remove the
    reference from this host's overlay.

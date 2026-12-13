@@ -10,6 +10,11 @@ Setting up a new computer means giving an agent one README.
 It works through a **private git repo you own** (your "agent-config"). agent-sync is the small tool that
 installs that repo on each machine and keeps every copy in sync. It talks only to your git remote.
 
+**Why not plain dotfiles?** Dotfiles work when you are the only one editing. Here Claude Code rewrites
+`settings.json` itself, and agents edit skills on whichever machine they run on, usually without committing.
+agent-sync commits and pulls on a timer, keeps per-machine settings apart from shared ones, holds back likely
+secrets, and tells the next agent when something is stuck.
+
 ## How it works
 
 ```
@@ -61,8 +66,20 @@ git clone https://github.com/blobspire/agent-sync ~/.local/share/agent-sync
 
 ```bash
 gh repo create agent-config --private          # or any empty private git repo
+agent-sync new --host laptop --remote https://github.com/<you>/agent-config --dry-run   # what would be shared
 agent-sync new --host laptop --remote https://github.com/<you>/agent-config
 agent-sync timer install
+```
+
+Skills, commands and agents are shared from here on. Settings and `CLAUDE.md` text start out as the laptop's
+own (`hosts/laptop.json`, `hosts/laptop.md`), because agent-sync can't tell which of them belong everywhere.
+**Share them before you add the next machine:**
+
+```bash
+agent-sync settings factor     # with one machine, moves all its settings into settings/base.json
+cd ~/.claude/agent-config      # move rules that hold everywhere from hosts/laptop.md to CLAUDE.md,
+                               # and settings only the laptop needs back to hosts/laptop.json
+agent-sync
 ```
 
 **Every other machine:**
@@ -74,10 +91,15 @@ agent-sync doctor                               # tools, plugins, hook scripts t
 agent-sync timer install
 ```
 
-`--adopt` makes the first install change nothing about how the machine behaves. Its current settings
-become its overlay, its CLAUDE.md text moves into `hosts/<host>.md`, skills that exist only here get
-shared, and local copies that differ from the repo's are backed up before being replaced (`--prefer local`
-keeps the local version instead). [SETUP.md](SETUP.md) walks an agent through all of this.
+`--adopt` keeps what the machine already has. Its settings win over the shared ones and become its overlay,
+its CLAUDE.md text moves into `hosts/<host>.md`, skills that exist only here get shared, and local copies that
+differ from the repo's are backed up before being replaced (`--prefer local` keeps the local version instead).
+It also gets the shared instructions and any shared settings it didn't have; the dry run lists them. Without
+`--adopt`, `settings.json` is replaced by the shared one (the old file goes to the backups folder), and local
+skills that differ are left alone and reported.
+
+Each machine needs its own `--host` name; one that's taken is refused. Add `--same-machine` when you're setting
+up the same computer again, say after a reinstall. [SETUP.md](SETUP.md) walks an agent through all of this.
 
 ## Commands
 
@@ -90,8 +112,8 @@ keeps the local version instead). [SETUP.md](SETUP.md) walks an agent through al
 | `agent-sync settings show [--host H]` | This machine's generated settings, or another host's |
 | `agent-sync settings factor` | Move settings identical on every host into `base.json` (no host changes) |
 | `agent-sync timer install\|remove\|status` | launchd agent (macOS) or systemd user timer (Linux), every 5 min |
-| `agent-sync new` / `init` | Set up the first machine / a further machine |
-| `agent-sync uninstall` | Turn it off here, replacing links with real copies |
+| `agent-sync new` / `init` | Set up the first machine / a further machine; `--dry-run` previews either |
+| `agent-sync uninstall` | Turn it off here, replacing links with real copies (see [Uninstall](#uninstall)) |
 
 ## The config repo
 
@@ -141,9 +163,15 @@ the links. `doctor` checks the block is current and under Codex's 32 KB default 
   is well) tells the next agent there exactly how to resolve it. If a problem lasts longer than
   `notify_after_hours`, the `notify` shell command runs with `AGENT_SYNC_HOST`, `AGENT_SYNC_PROBLEM` and
   `AGENT_SYNC_HINT` set.
-- **Secrets**: every commit's added lines are scanned for common token shapes and `*_KEY=`-style
-  assignments. A hit holds the commit and is reported (file and line, never the value). Add
-  `agent-sync: allow` to a line that is a false positive.
+- **Secrets**: added lines are scanned for common token shapes and long `API_KEY=`-style assignments, before
+  agent-sync commits and again before any commit is pushed, including ones made with git directly. A hit, or a
+  new `.env` file, holds the sync and is reported (file and line, never the value). Add `agent-sync: allow` to
+  a line that is a false positive. In `settings.json`, `env` values that look like credentials stay local.
+- **What the scan misses**: it only knows patterns. A short password in a skill, or a token in a format it
+  hasn't seen, gets through. Read the `new --dry-run` list before the first push, and keep secrets out of
+  skills and notes.
+- **Public repos**: `new` refuses a remote that anyone can read (`--allow-public` overrides), and `doctor`
+  warns about one. The 5-minute sync doesn't check, so run `doctor` if you change the repo's visibility.
 - **Accidents**: a sync that deletes more than 20 files, more than half the repo, or more than half of the
   skills, commands, agents or notes (at least 2) is held until you run `agent-sync --allow-deletes`. Files
   over `max_file_mb` (5 MB) are held the same way, and so is any JSON file in the repo that doesn't parse
@@ -159,16 +187,42 @@ the links. `doctor` checks the block is current and under Codex's 32 KB default 
   new machine) is recorded and shown by the SessionStart hook, `status` and `doctor`.
 - **Backups**: anything agent-sync replaces on a machine is moved to
   `~/.local/state/agent-sync/backups/<time>/` first. Everything in the repo has git history.
-- Never touched: `~/.claude.json` (logins), sessions and transcripts, the plugin cache, claude.ai's
-  `skills/synced/`, `settings.local.json`, and symlinks that belong to other tools.
 
 See [SECURITY.md](SECURITY.md) for the threat model.
+
+## What isn't synced
+
+- `~/.claude.json` (logins and MCP servers), sessions and transcripts, auto memory, `settings.local.json`.
+- The plugin cache. Which plugins are on is a setting, so it can be shared; `doctor` lists ones to install.
+- Anything else in `~/.claude`, such as `hooks/`, `rules/`, `output-styles/` and `keybindings.json`. To share a
+  hook script, put it in the config repo's `hooks/` and point the setting at `{{CONFIG}}/hooks/<name>`.
+- Files the config repo's `.gitignore` covers: `.env`, `*.pem`, `*.key`, `.venv/` and `node_modules/`, even
+  inside a shared skill. (A config repo made by an older version doesn't have those lines; add them.)
+- claude.ai's `skills/synced/`, and symlinks that belong to other tools.
+
+## Uninstall
+
+```bash
+agent-sync uninstall                               # timer, links and hook go; skills become real copies
+~/.local/share/agent-sync/install.sh --uninstall   # removes the agent-sync command
+rm -rf ~/.local/share/agent-sync
+```
+
+Your settings stay as they are, and the shared instructions are written into `~/.claude/CLAUDE.md`. Other
+machines aren't affected. Two folders stay behind:
+
+- `~/.local/share/agent-config`, the config repo. `CLAUDE.md` still imports `notes/INDEX.md` from it, and
+  settings may run its hook scripts, so remove those lines before deleting it. The "Shared setup" section
+  there describes agent-sync; it can go too.
+- `~/.local/state/agent-sync`, with the log, the backups of files agent-sync replaced, and a copy of the
+  secrets it kept local. Delete it once you don't need the backups.
 
 ## Limits
 
 - Claude Code, plus Codex for instructions and skills (settings aren't translated to Codex's
   `config.toml`).
-- Auto memory stays per machine (Claude Code has no setting to move it). Notes are the shared alternative.
+- Auto memory stays per machine. Claude Code's `autoMemoryDirectory` setting can move it, but agent-sync
+  doesn't sync it. Notes are the shared alternative.
 - A settings value of JSON `null` can't be expressed in an overlay (`null` means delete).
 - Lists are replaced whole, not merged: if a machine edits a list that comes from `base.json` (say
   `permissions.allow`), its overlay holds the whole list, and later changes to that list in the base no

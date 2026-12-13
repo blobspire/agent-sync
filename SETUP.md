@@ -36,16 +36,27 @@ Ask the user for a short name for this computer (e.g. `laptop`) and create an **
 (`gh repo create agent-config --private`). Then:
 
 ```bash
-agent-sync new --host laptop --remote <repo-url>
+agent-sync new --host laptop --remote <repo-url> --dry-run
 ```
 
-This copies the current skills, commands, agents and settings into the repo, links them back, and pushes.
-Read the output with the user: anything listed under "keeping on this machine only (look like secrets)"
-stayed out of the repo.
+Go through the list with the user, since everything under "would share" is pushed. Anything listed as
+"look like secrets" or under "would stay on this machine" stays out of the repo, but the scan misses some
+secrets, so look at the files too. Then run it without `--dry-run`. It moves the current skills, commands and
+agents into the repo, links them back, copies the settings to `hosts/laptop.json`, moves the CLAUDE.md text to
+`hosts/laptop.md`, and pushes.
+
+Settings and instructions are still the laptop's own at this point. To share them, ask the user which ones
+belong on every machine, then:
+
+- Run `agent-sync settings factor` to move all settings into `settings/base.json`, and put the ones only this
+  machine needs back under `"settings"` in `hosts/laptop.json`.
+- In `~/.claude/agent-config`, move the rules that hold everywhere from `hosts/laptop.md` to `CLAUDE.md`.
+- Run `agent-sync`.
 
 ## 3b. Another machine: join the existing config repo
 
-If the repo has a `hosts/<name>.json` for this computer, use that name. Otherwise pick a new one.
+Pick a name that isn't in the repo's `hosts/` yet. If this same computer was set up before (a reinstall), use
+its old name and add `--same-machine`.
 
 ```bash
 agent-sync init <repo-url> --host desktop --adopt --dry-run
@@ -57,7 +68,9 @@ Show the user the plan:
   shared skill. Compare them first. If the local one is better, either rerun with `--prefer local`, or merge
   the improvements into the repo version after installing.
 - `adopt into repo`: a skill only this machine had will now be shared with every machine.
-- `settings.json: would change ...`: with `--adopt`, only agent-sync's own SessionStart hook should appear.
+- `this machine would get shared settings it didn't have: ...`: these come from `settings/base.json`. To keep
+  one off here, set it to `null` in this host's overlay after installing.
+- `settings.json: would change ...`: with `--adopt`, only those and agent-sync's own SessionStart hook.
 
 Then run it for real (without `--dry-run`).
 
