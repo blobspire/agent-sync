@@ -311,8 +311,8 @@ def _sync(ctx: Context, st: State, lines: List[str], allow_deletes: bool, allow_
             st.open_problem(
                 "held",
                 "Local changes were NOT synced: " + " | ".join(issues) + ".",
-                "Fix what's listed (secrets belong in settings.local.json or an env var). If deletions or large "
-                "files are intended, run `agent-sync --allow-deletes` / `--allow-large`.",
+                "Fix what's listed (secrets belong in your shell's environment or a secret manager). If deletions or "
+                "large files are intended, run `agent-sync --allow-deletes` / `--allow-large`.",
             )
             return
         first = not git.has_commits()

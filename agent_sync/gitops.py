@@ -27,15 +27,16 @@ class Git:
         self.email = email
 
     def run(self, *args: str, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
-        cmd = ["git", "-C", str(self.repo), "-c", "core.quotepath=off"]
+        # Unsigned: a timer can't answer a passphrase or touch-ID prompt, and a failed signature stops the sync.
+        cmd = ["git", "-C", str(self.repo), "-c", "core.quotepath=off", "-c", "commit.gpgsign=false"]
         if self.name:
             cmd += ["-c", f"user.name={self.name}"]
         if self.email:
             cmd += ["-c", f"user.email={self.email}"]
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0", LC_ALL="C", GIT_EDITOR="true")
         try:
-            result = subprocess.run(
-                cmd + list(args), capture_output=True, text=True, env=env, timeout=timeout
+            result = subprocess.run(  # errors=replace: a diff can hold text that isn't UTF-8
+                cmd + list(args), capture_output=True, text=True, errors="replace", env=env, timeout=timeout
             )
         except FileNotFoundError:
             raise AgentSyncError("git isn't installed or isn't on PATH.")

@@ -36,8 +36,8 @@ Secrets don't belong in the config repo, even a private one. agent-sync helps ke
 - In `settings.json`, values with those shapes and `env` entries named like `*_TOKEN`, `*_SECRET` or
   `*_API_KEY` are kept in `~/.local/state/agent-sync/local-settings.json` (mode 600) on that machine only.
 
-The scan is a seatbelt, not a guarantee: it can't recognize every secret. Prefer `settings.local.json`,
-environment variables or a secret manager.
+The scan is a seatbelt, not a guarantee: it can't recognize every secret. Prefer environment variables set
+in your shell, or a secret manager.
 
 ## Reporting a vulnerability
 

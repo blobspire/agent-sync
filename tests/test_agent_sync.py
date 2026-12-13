@@ -974,6 +974,31 @@ class ReviewFixesRound3(Base):
         self.assertFalse((self.b.repo / "skills/foo/notes.txt").exists())
 
 
+class SaferFirstRun(Base):
+    """Regression pins for what a review of a stranger's first run found."""
+
+    def problems(self, m: Machine) -> dict:
+        return m.state()["problems"]
+
+    # git -----------------------------------------------------------------------------------------
+
+    def test_text_that_is_not_utf8_does_not_stop_syncing(self):
+        self.a.write(".claude/skills/foo/menu.txt", "")
+        (self.a.claude / "skills/foo/menu.txt").write_bytes(b"caf\xe9\n")
+        self.a.run()
+        self.assertNotIn("error", self.problems(self.a))
+        self.b.run()
+        self.assertEqual((self.b.claude / "skills/foo/menu.txt").read_bytes(), b"caf\xe9\n")
+
+    def test_commit_signing_that_needs_a_person_does_not_stop_syncing(self):
+        (self.a.home / ".gitconfig").write_text("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n")
+        self.a.write(".claude/skills/foo/SKILL.md", "v2\n")
+        self.a.run()
+        self.assertNotIn("error", self.problems(self.a))
+        self.b.run()
+        self.assertEqual(self.b.read(".claude/skills/foo/SKILL.md"), "v2\n")
+
+
 class SecretNameTest(unittest.TestCase):
     SECRET = ["GITHUB_TOKEN", "SECRET_KEY", "DB_PASSWORD_PROD", "githubToken", "ANTHROPIC_API_KEY",
               "AWS_SECRET_ACCESS_KEY", "DB_PASS", "SMTP_PASS", "NPM_AUTH", "BASIC_AUTH", "MINIO_ACCESS_KEY",
